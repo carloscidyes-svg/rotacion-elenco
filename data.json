@@ -968,17 +968,17 @@
     {
       "name": "Shanisse",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Laura",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Antonio",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Dimitri",
