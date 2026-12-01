@@ -907,8 +907,8 @@
     },
     {
       "name": "Gabi",
-      "tier": "A",
-      "active": false
+      "tier": "B",
+      "active": true
     },
     {
       "name": "Shakira",
