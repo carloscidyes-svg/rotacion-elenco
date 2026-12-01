@@ -953,7 +953,7 @@
     {
       "name": "Gaby",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Abigail",
@@ -963,7 +963,7 @@
     {
       "name": "Pierre",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Shanisse",
