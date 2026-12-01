@@ -913,12 +913,12 @@
     {
       "name": "Shakira",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Ivan",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Suzette",
@@ -933,7 +933,7 @@
     {
       "name": "Krystal",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Franchy",
