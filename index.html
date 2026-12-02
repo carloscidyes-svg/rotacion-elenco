@@ -111,7 +111,7 @@ const state = {
   newName: "", newTier: "A",
   history: [], future: [],
   saveStatus: "idle", sha: null,
-  period: "all", histSortDate: null, copiedIdx: null,
+  period: "all", confirmDelDate: null, histSortDate: null, copiedIdx: null,
 };
 const HISTORY_LIMIT = 25;
 
@@ -493,6 +493,10 @@ function toggleActive(name) {
   const nextRoster = state.roster.map(p => p.name === name ? { ...p, active: !p.active } : p);
   applyChange({ dates: state.dates, matrix: state.matrix, roster: nextRoster, availability: state.availability });
 }
+function setAllActive(flag) {
+  const nextRoster = state.roster.map(p => ({ ...p, active: flag }));
+  applyChange({ dates: state.dates, matrix: state.matrix, roster: nextRoster, availability: state.availability });
+}
 function toggleGender(name) {
   const nextRoster = state.roster.map(p => p.name === name ? { ...p, tier: p.tier === "A" ? "B" : "A" } : p);
   applyChange({ dates: state.dates, matrix: state.matrix, roster: nextRoster, availability: state.availability });
@@ -718,6 +722,12 @@ function renderPlanificarMes() {
     </div>
     <div class="hint">Toca una celda para ciclar: vacío → jugó → moderó → modera y juega. Toca una <b>fecha</b> para subir arriba a quienes estuvieron ese día (tócala otra vez para volver al orden A‑Z). Borde rojo = no disponible.${hasInactive ? " Los nombres en gris e itálica están inactivos, pero participaron este mes." : ""}</div>
 
+    ${sortDi >= 0 ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:#25232a;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px">
+      <span>Fecha seleccionada: <b style="color:var(--amber)">${formatDate(field.slice(5))}</b></span>
+      ${state.confirmDelDate === field.slice(5)
+        ? `<span style="display:flex;gap:6px"><button data-action="delete-date" data-date="${field.slice(5)}" style="background:var(--coral);color:var(--ink);border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer">Sí, eliminar</button><button data-action="cancel-del-date" style="background:transparent;color:var(--mute);border:1px solid #3a3840;border-radius:6px;padding:5px 10px;font-size:11px;cursor:pointer">No</button></span>`
+        : `<button data-action="ask-del-date" data-date="${field.slice(5)}" style="background:transparent;color:var(--coral);border:1px solid var(--coral);border-radius:6px;padding:5px 10px;font-size:11px;cursor:pointer">Eliminar esta fecha…</button>`}
+    </div>` : ""}
     <div style="display:flex">
       <div style="width:78px;flex-shrink:0">
         <div data-action="sort-plan" data-field="name" style="height:34px;margin-bottom:4px;display:flex;align-items:center;font-size:10px;color:var(--mute);cursor:pointer;user-select:none">Nombre${sortArrow("name")}</div>
@@ -733,7 +743,6 @@ function renderPlanificarMes() {
               const on = field === "date:" + d;
               return `<div style="flex:1 0 44px;max-width:90px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px">
                 <span data-action="sort-plan" data-field="date:${d}" style="font-size:11px;font-weight:${on?700:400};color:${on?"var(--ink)":"var(--mute)"};background:${on?"var(--amber)":"transparent"};border-radius:5px;padding:1px 5px;cursor:pointer;user-select:none">${parseInt(day,10)}/${parseInt(mo,10)}</span>
-                <span data-action="delete-date" data-date="${d}" style="font-size:9px;color:var(--coral);cursor:pointer;line-height:1;opacity:.7">✕</span>
               </div>`;
             }).join("")}
           </div>
@@ -1137,6 +1146,10 @@ function renderElenco() {
 
   html += `<div class="card">
     <div class="label">ELENCO COMPLETO (${state.roster.length})</div>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <button data-action="set-all-active" data-flag="1" style="flex:1;background:transparent;border:1px solid var(--green);color:var(--green);border-radius:8px;padding:8px;font-size:12px;font-weight:700;cursor:pointer">Activar todos</button>
+      <button data-action="set-all-active" data-flag="0" style="flex:1;background:transparent;border:1px solid #3a3840;color:var(--mute);border-radius:8px;padding:8px;font-size:12px;font-weight:700;cursor:pointer">Desactivar todos</button>
+    </div>
     <div class="hint">"Inactivo" lo saca de sugerencias, alertas y de la planificación futura, pero sigue apareciendo (en gris) en los meses y fechas donde participó. Eliminar borra a la persona y sus datos por completo.</div>
     <div style="display:flex;flex-direction:column;gap:6px">
       ${state.roster.map(p => `
@@ -1203,9 +1216,7 @@ function render() {
             </div>
             <span style="font-size:12px;color:var(--mute);display:flex;align-items:center;gap:8px">
               Si Y Nighters
-              ${state.saveStatus==="saving" ? `<span style="color:var(--amber)">· Guardando…</span>` : ""}
-              ${state.saveStatus==="saved" ? `<span style="color:var(--green)">· Guardado ✓</span>` : ""}
-              ${state.saveStatus==="error" ? `<span style="color:var(--coral)">· Error al guardar, reintenta</span>` : ""}
+              <button data-action="save-now" ${state.saveStatus==="saving"?"disabled":""} style="background:${state.saveStatus==="error"?"var(--coral)":state.saveStatus==="saved"?"var(--green)":"var(--amber)"};color:var(--ink);border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer">${state.saveStatus==="saving"?"Guardando…":state.saveStatus==="saved"?"Guardado ✓":state.saveStatus==="error"?"Error · Reintentar":"Guardar"}</button>
               <button data-action="change-token" style="background:none;border:none;color:var(--dim);font-size:11px;text-decoration:underline;cursor:pointer;padding:0">cambiar token</button>
             </span>
           </div>
@@ -1253,7 +1264,9 @@ document.addEventListener("click", (e) => {
       render();
       break;
     }
-    case "delete-date": deleteDate(el.dataset.date); break;
+    case "delete-date": state.confirmDelDate = null; state.planSort = { field: "name", dir: "asc" }; deleteDate(el.dataset.date); break;
+    case "ask-del-date": state.confirmDelDate = el.dataset.date; render(); break;
+    case "cancel-del-date": state.confirmDelDate = null; render(); break;
     case "set-period": state.period = el.dataset.period; try { localStorage.setItem("period", state.period); } catch (e2) {} state.tappedBar = null; render(); break;
     case "hist-sort-date": state.histSortDate = state.histSortDate === el.dataset.date ? null : el.dataset.date; render(); break;
     case "delete-consult-date": deleteConsultDate(el.dataset.date); break;
@@ -1281,10 +1294,12 @@ document.addEventListener("click", (e) => {
       if (state.availNewDate) { const d = state.availNewDate; state.availNewDate = ""; addConsultDate(d); }
       break;
     }
+    case "set-all-active": setAllActive(el.dataset.flag === "1"); break;
     case "toggle-gender": toggleGender(el.dataset.name); break;
     case "toggle-active": toggleActive(el.dataset.name); break;
     case "delete-member": deleteMember(el.dataset.name); break;
     case "add-member": addMember(); render(); break;
+    case "save-now": if (state.saveStatus !== "saving") persist(); break;
     case "change-token": clearToken(); renderTokenScreen(); break;
   }
 });
