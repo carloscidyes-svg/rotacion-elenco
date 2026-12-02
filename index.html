@@ -19,6 +19,7 @@
     --dim: #6b6870;
     --green: #4a8f5f;
     --gender-b: #7a90c9;
+    --magenta: #D94A9C;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: var(--ink); color: var(--paper); font-family: 'Inter', system-ui, sans-serif; }
@@ -105,11 +106,12 @@ const state = {
   loaded: false, loadError: "",
   tab: "dashboard", tierFilter: "ALL", selectedMonth: "",
   tappedBar: null,
-  addingPlanDate: false, planNewDate: "", targetCastSize: 6,
+  addingPlanDate: false, planNewDate: "", targetCastSize: 6, planSort: { field: "name", dir: "asc" },
   availPerson: "", availNewDate: "",
   newName: "", newTier: "A",
   history: [], future: [],
   saveStatus: "idle", sha: null,
+  period: "all", histSortDate: null, copiedIdx: null,
 };
 const HISTORY_LIMIT = 25;
 
@@ -135,7 +137,8 @@ async function ghGetFile() {
   const content = b64DecodeUtf8(json.content.replace(/\n/g, ""));
   return JSON.parse(content);
 }
-async function ghPutFile(dataObj, message) {
+async function ghPutFile(dataObj, message, allowRetry) {
+  if (allowRetry === undefined) allowRetry = true;
   const content = b64EncodeUtf8(JSON.stringify(dataObj, null, 2));
   const body = { message: message || "Actualizar datos", content, branch: CONFIG.branch };
   if (state.sha) body.sha = state.sha;
@@ -144,6 +147,13 @@ async function ghPutFile(dataObj, message) {
     headers: { "Authorization": `Bearer ${getToken()}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (res.status === 409 && allowRetry) {
+    // Choque de versión: alguien (u otro toque tuyo) guardó justo antes. Refrescamos el sha y reintentamos UNA vez
+    // con la misma data (la más reciente que tienes en pantalla siempre gana).
+    const fresh = await ghGetFile();
+    if (fresh === "AUTH_ERROR") throw new Error("Token inválido al reintentar");
+    return ghPutFile(dataObj, message, false);
+  }
   if (!res.ok) {
     const t = await res.text().catch(() => "");
     throw new Error("PUT falló: " + res.status + " " + t);
@@ -152,18 +162,45 @@ async function ghPutFile(dataObj, message) {
   state.sha = json.content.sha;
 }
 
-async function persist() {
+// Cola de guardados: nunca dos PUT al mismo tiempo, para no pisarse los sha entre sí.
+let saveQueue = Promise.resolve();
+let pendingSaves = 0;
+function persist() {
+  pendingSaves++;
+  saveQueue = saveQueue.then(() => doPersist(), () => doPersist()).finally(() => { pendingSaves--; });
+  return saveQueue;
+}
+async function doPersist(attempt) {
+  attempt = attempt || 1;
   state.saveStatus = "saving"; render();
+  const payload = { dates: state.dates, matrix: state.matrix, roster: state.roster, availability: state.availability };
   try {
-    await ghPutFile({ dates: state.dates, matrix: state.matrix, roster: state.roster, availability: state.availability });
+    await ghPutFile(payload);
     state.saveStatus = "saved"; render();
     setTimeout(() => { if (state.saveStatus === "saved") { state.saveStatus = "idle"; render(); } }, 2000);
   } catch (e) {
-    console.error("No se pudo guardar", e);
+    console.error("No se pudo guardar (intento " + attempt + ")", e);
+    if (attempt < 3) {
+      // Reintenta con el sha más reciente, sea cual sea el motivo del fallo (no solo choque de versión)
+      try {
+        const fresh = await ghGetFile();
+        if (fresh !== "AUTH_ERROR") {
+          await new Promise(r => setTimeout(r, 500 * attempt));
+          return doPersist(attempt + 1);
+        }
+      } catch (e2) { console.error("No se pudo refrescar antes de reintentar", e2); }
+    }
     state.saveStatus = "error"; render();
-    setTimeout(() => { if (state.saveStatus === "error") { state.saveStatus = "idle"; render(); } }, 4000);
+    setTimeout(() => { if (state.saveStatus === "error") { state.saveStatus = "idle"; render(); } }, 6000);
   }
 }
+
+window.addEventListener("beforeunload", (e) => {
+  if (pendingSaves > 0 || state.saveStatus === "saving") {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 
 function renderTokenScreen(errorMsg) {
   const app = document.getElementById("app");
@@ -212,7 +249,9 @@ async function boot() {
     state.dates = SEED_DATES; state.matrix = SEED_MATRIX; state.roster = SEED_ROSTER; state.availability = SEED_AVAILABILITY;
   }
   const months = [...new Set(state.dates.map(d => d.slice(0,7)))].sort();
-  state.selectedMonth = months[months.length - 1] || "";
+  const curM = todayStr().slice(0,7);
+  state.selectedMonth = months.includes(curM) ? curM : (months[months.length - 1] || "");
+  initPeriod();
   state.loaded = true;
   render();
 }
@@ -268,6 +307,69 @@ function formatDate(d) {
 }
 function todayStr() { return new Date().toISOString().slice(0,10); }
 function esc(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+function isPlayed(v) { return v === 1 || v === 2; }
+function isHost(v) { return v === 0 || v === 2; }
+function hasVal(v) { return v === 0 || v === 1 || v === 2; }
+function cellBg(v, empty) { return v===1 ? "var(--amber)" : v===0 ? "var(--teal)" : v===2 ? "var(--magenta)" : (empty || "#25232a"); }
+function cellLabel(v, fut) {
+  if (v===1) return fut ? "Juega (planificado)" : "Jugó";
+  if (v===0) return fut ? "Modera (planificado)" : "Moderó";
+  if (v===2) return fut ? "Modera y juega (planificado)" : "Moderó y jugó";
+  return "No estuvo";
+}
+// Para ordenar por una fecha: primero quien moderó y jugó, luego quien jugó, luego quien solo moderó, luego el resto
+function rankAt(v) { return v===2 ? 0 : v===1 ? 1 : v===0 ? 2 : 3; }
+const WEEKDAYS = ["Dom","Lun","Mar","Mié","Jue","Vie","Sáb"];
+function weekday(d) { return WEEKDAYS[new Date(d + "T12:00:00").getDay()]; }
+function alpha(a, b) { return a.name.localeCompare(b.name); }
+function legendHtml(shape, extra) {
+  const r = shape === "dot" ? "999px" : "2px";
+  const item = (c, t) => `<span><span style="display:inline-block;width:10px;height:10px;background:${c};border-radius:${r};margin-right:5px;vertical-align:-1px"></span>${t}</span>`;
+  return `<div style="display:flex;gap:14px;margin-top:12px;font-size:11px;color:var(--mute);flex-wrap:wrap">
+    ${item("var(--amber)","Jugó")}${item("var(--teal)","Moderó")}${item("var(--magenta)","Moderó y jugó")}${item("#3a3840","No estuvo")}${extra||""}
+  </div>`;
+}
+
+/* ---------- Periodo (últimos 3/6 meses, por año, todo) ---------- */
+function getYears() { return [...new Set(state.dates.map(d => d.slice(0,4)))].sort(); }
+function periodOptions() {
+  const o = [["3m","Últimos 3 meses"],["6m","Últimos 6 meses"]];
+  getYears().forEach(y => o.push(["y:"+y, y]));
+  o.push(["all","Todo"]);
+  return o;
+}
+function periodLabel() { const f = periodOptions().find(o => o[0] === state.period); return f ? f[1] : "Todo"; }
+function inPeriod(d) {
+  const p = state.period;
+  if (!p || p === "all") return true;
+  if (p.startsWith("y:")) return d.slice(0,4) === p.slice(2);
+  const t = new Date(); t.setMonth(t.getMonth() - (p === "3m" ? 3 : 6));
+  return d >= t.toISOString().slice(0,10);
+}
+function periodIdxs() { return state.dates.map((d,i)=>({d,i})).filter(x => inPeriod(x.d)); }
+function initPeriod() {
+  let saved = null;
+  try { saved = localStorage.getItem("period"); } catch (e) {}
+  const yNow = todayStr().slice(0,4);
+  if (saved && periodOptions().some(o => o[0] === saved)) state.period = saved;
+  else state.period = getYears().includes(yNow) ? "y:" + yNow : "3m";
+}
+// Activos + cualquiera que esté inactivo pero tenga al menos una entrada en esas fechas
+function peopleWithin(idxs, useTier) {
+  return state.roster.filter(p => {
+    if (useTier && state.tierFilter !== "ALL" && p.tier !== state.tierFilter) return false;
+    if (p.active) return true;
+    const vals = state.matrix[p.name] || [];
+    return idxs.some(({i}) => hasVal(vals[i]));
+  });
+}
+function nameStyle(p) { return p.active ? "" : "color:var(--dim);font-style:italic;"; }
+function renderPeriodBar() {
+  return `<div style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;align-items:center">
+    <span style="font-size:11px;color:var(--dim);margin-right:2px">Periodo:</span>
+    ${periodOptions().map(([k,l]) => `<button data-action="set-period" data-period="${k}" class="filterbtn ${state.period===k?"active":""}">${l}</button>`).join("")}
+  </div>`;
+}
 
 function getMonths() { return [...new Set(state.dates.map(d => d.slice(0,7)))].sort(); }
 function getMaxMonthSessions() {
@@ -289,13 +391,13 @@ function computeAlertsList(list) {
     const debutIdx = vals.findIndex(v => v !== null && v !== undefined);
     const hasPastHistory = debutIdx !== -1 && debutIdx <= lastPastIdx;
     let consecutivePlayed = 0;
-    for (let i = lastPastIdx; i >= debutIdx; i--) { if (vals[i] === 1) consecutivePlayed++; else break; }
+    for (let i = lastPastIdx; i >= debutIdx; i--) { if (isPlayed(vals[i])) consecutivePlayed++; else break; }
     let consecutivePlayedFull = 0;
-    for (let i = dates.length - 1; i >= debutIdx; i--) { if (vals[i] === 1) consecutivePlayedFull++; else break; }
+    for (let i = dates.length - 1; i >= debutIdx; i--) { if (isPlayed(vals[i])) consecutivePlayedFull++; else break; }
     let showsSincePlayed = 0;
-    for (let i = lastPastIdx; i >= debutIdx; i--) { if (vals[i] === 1) break; showsSincePlayed++; }
+    for (let i = lastPastIdx; i >= debutIdx; i--) { if (isPlayed(vals[i])) break; showsSincePlayed++; }
     let showsSincePlayedFull = 0;
-    for (let i = dates.length - 1; i >= debutIdx; i--) { if (vals[i] === 1) break; showsSincePlayedFull++; }
+    for (let i = dates.length - 1; i >= debutIdx; i--) { if (isPlayed(vals[i])) break; showsSincePlayedFull++; }
     let status = "ok";
     if (!hasPastHistory) status = "new";
     else if (consecutivePlayedFull >= 3) status = "cap";
@@ -310,28 +412,33 @@ function getPerformers() {
   return state.roster.filter(p => p.active && (state.tierFilter === "ALL" || p.tier === state.tierFilter));
 }
 function getAllActivePerformers() { return state.roster.filter(p => p.active); }
-function getYearData(list) {
+function getPeriodData(list, idxs) {
   return list.map(p => {
     const vals = state.matrix[p.name] || [];
-    const count = vals.reduce((acc, v) => acc + (v === 1 ? 1 : 0), 0);
+    const count = idxs.reduce((acc,{i}) => acc + (isPlayed(vals[i]) ? 1 : 0), 0);
     return { name: p.name, value: count, tier: p.tier };
-  }).sort((a,b) => b.value - a.value);
+  }).sort((a,b) => b.value - a.value || a.name.localeCompare(b.name));
 }
+
 function getMonthlyData(list, month) {
   const idxs = state.dates.map((d,i)=>({d,i})).filter(x => x.d.slice(0,7) === month);
   return list.map(p => {
     const vals = state.matrix[p.name] || [];
-    const count = idxs.reduce((acc,{i}) => acc + (vals[i] === 1 ? 1 : 0), 0);
+    const count = idxs.reduce((acc,{i}) => acc + (isPlayed(vals[i]) ? 1 : 0), 0);
     return { name: p.name, value: count, tier: p.tier };
   }).sort((a,b) => b.value - a.value);
 }
 function getUpcomingTeams() {
   const t = todayStr();
   return state.dates.map((d,i)=>({d,i})).filter(x => x.d > t).map(({d,i}) => {
-    const all = getAllActivePerformers();
-    const playing = all.filter(p => (state.matrix[p.name]||[])[i] === 1).map(p => p.name);
-    const hosting = all.filter(p => (state.matrix[p.name]||[])[i] === 0).map(p => p.name);
-    return { date: d, playing, hosting };
+    const all = [...state.roster].sort(alpha);
+    const at = (p) => (state.matrix[p.name]||[])[i];
+    return {
+      date: d,
+      playing: all.filter(p => at(p) === 1).map(p => p.name),
+      hostPlays: all.filter(p => at(p) === 2).map(p => p.name),
+      hosting: all.filter(p => at(p) === 0).map(p => p.name),
+    };
   }).sort((a,b) => a.date.localeCompare(b.date));
 }
 
@@ -339,12 +446,24 @@ function getUpcomingTeams() {
    ACCIONES (todas pasan por applyChange, para deshacer/rehacer)
    ===================================================================== */
 function cyclePlanCell(name, dateIdx) {
-  const arr = [...(state.matrix[name] || [])];
+  const arr = [...(state.matrix[name] || state.dates.map(() => null))];
   const cur = arr[dateIdx];
-  arr[dateIdx] = (cur === null || cur === undefined) ? 1 : cur === 1 ? 0 : null;
+  // vacío → jugó → moderó → modera y juega → vacío
+  arr[dateIdx] = (cur === null || cur === undefined) ? 1 : cur === 1 ? 0 : cur === 0 ? 2 : null;
   const nextMatrix = { ...state.matrix, [name]: arr };
   applyChange({ dates: state.dates, matrix: nextMatrix, roster: state.roster, availability: state.availability });
 }
+function addConsultDate(d) {
+  if (!d) return;
+  const nextAvailability = { ...state.availability, [d]: { ...(state.availability[d] || {}) } };
+  applyChange({ dates: state.dates, matrix: state.matrix, roster: state.roster, availability: nextAvailability });
+}
+function deleteConsultDate(d) {
+  const nextAvailability = { ...state.availability };
+  delete nextAvailability[d];
+  applyChange({ dates: state.dates, matrix: state.matrix, roster: state.roster, availability: nextAvailability });
+}
+
 function addPlanDate() {
   const d = state.planNewDate;
   if (!d || state.dates.includes(d)) return;
@@ -408,33 +527,38 @@ function cycleAvailability(date, name) {
 function renderDashboard() {
   const allActive = getAllActivePerformers();
   const allAlerts = computeAlertsList(allActive);
-  const yearData = getYearData(allActive);
+  const pIdxs = periodIdxs();
+  const periodData = getPeriodData(allActive, pIdxs);
   const monthlyData = getMonthlyData(allActive, state.selectedMonth);
   const months = getMonths();
   const todaysStr = todayStr();
+  const showsDone = pIdxs.filter(x => x.d <= todaysStr).length;
+  const showsPlanned = pIdxs.length - showsDone;
 
-  const totalShows = yearData.reduce((a,p) => a + p.value, 0);
-  const avgPerPerson = yearData.length ? (totalShows / yearData.length).toFixed(1) : "0";
+  const totalShows = periodData.reduce((a,p) => a + p.value, 0);
+  const avgPerPerson = periodData.length ? (totalShows / periodData.length).toFixed(1) : "0";
   const suggestedNext = allAlerts.filter(a => a.status !== "new" && a.status !== "cap")
     .sort((a,b) => b.showsSincePlayedFull - a.showsSincePlayedFull).slice(0,4);
   const mustRotateOut = allAlerts.filter(a => a.status === "cap").sort((a,b) => b.consecutivePlayedFull - a.consecutivePlayedFull);
   const avgForTier = (tier) => {
-    const list = state.roster.filter(p => p.active && p.tier === tier);
+    const list = periodData.filter(p => p.tier === tier);
     if (!list.length) return null;
-    const total = list.reduce((acc,p) => acc + (state.matrix[p.name]||[]).reduce((a,v) => a + (v===1?1:0), 0), 0);
-    return (total/list.length).toFixed(1);
+    return (list.reduce((a,p) => a + p.value, 0) / list.length).toFixed(1);
   };
   const avgA = avgForTier("A"), avgB = avgForTier("B");
 
   const dim = (tier) => state.tierFilter !== "ALL" && state.tierFilter !== tier;
   const emph = (tier) => state.tierFilter !== "ALL" && state.tierFilter === tier;
   const genderColor = (tier) => tier === "A" ? "var(--amber)" : "var(--teal)";
+  const pillFor = (name, border) => {
+    const person = state.roster.find(r => r.name === name);
+    const tier = person ? person.tier : "B";
+    return `<span class="pill2" style="${border?`border:1px solid ${border};`:""}opacity:${dim(tier)?0.35:1};box-shadow:${emph(tier)?`0 0 0 2px ${genderColor(tier)}`:"none"}">${esc(name)}</span>`;
+  };
 
   const upcomingTeams = getUpcomingTeams();
-
   let html = "";
 
-  // Resumen
   html += `<div class="card" style="margin-bottom:20px">
     <div class="label">SUGERIDOS PARA LA PRÓXIMA FECHA</div>
     <div class="hint">Los 4 con más tiempo sin jugar, contemplando lo ya programado a futuro. No incluye a quien ya está al tope (ver abajo) ni a quien acaba de entrar sin historial.</div>
@@ -454,14 +578,46 @@ function renderDashboard() {
             ${esc(a.name)} <span style="color:var(--amber);font-weight:700">· ${a.consecutivePlayedFull} seguidas</span>
           </span>`).join("")}
       </div>` : ""}
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
-      <div><div style="color:var(--dim);font-size:11px">Promedio por persona (año)</div><div style="font-weight:700">${avgPerPerson} shows</div></div>
-      <div><div style="color:var(--dim);font-size:11px">Balance Hombres vs Mujeres</div>
+  </div>`;
+
+  if (upcomingTeams.length > 0) {
+    html += `<div class="card" style="margin-bottom:20px">
+      <div class="label">EQUIPOS PROGRAMADOS</div>
+      <div class="hint">Quién ya está asignado en cada fecha futura. Borde magenta = modera y juega.</div>
+      <div style="display:flex;flex-direction:column;gap:12px">
+        ${upcomingTeams.map(t => `
+          <div style="border-top:1px solid var(--line);padding-top:10px">
+            <div style="font-size:12px;color:var(--amber);font-weight:700;margin-bottom:6px">${weekday(t.date)} ${formatDate(t.date)} <span style="color:var(--dim);font-weight:400">· ${t.playing.length + t.hostPlays.length} juegan</span></div>
+            ${(t.playing.length + t.hostPlays.length) === 0 ? `<div style="font-size:12px;color:var(--dim)">Todavía no hay nadie asignado a jugar.</div>` : `
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:${t.hosting.length?"6px":"0"}">
+              ${t.hostPlays.map(n => pillFor(n, "var(--magenta)")).join("")}
+              ${t.playing.map(n => pillFor(n)).join("")}
+            </div>`}
+            ${t.hosting.length > 0 ? `<div style="font-size:11px;color:var(--teal)">Modera: ${t.hosting.map(esc).join(", ")}</div>` : ""}
+          </div>`).join("")}
+      </div>
+    </div>`;
+  }
+
+  html += renderPeriodBar();
+
+  html += `<div class="card" style="margin-bottom:20px">
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;font-size:13px">
+      <div><div style="color:var(--dim);font-size:11px">Shows en el periodo</div><div style="font-weight:700">${showsDone}${showsPlanned?` <span style="color:var(--dim);font-weight:400">+${showsPlanned} prog.</span>`:""}</div></div>
+      <div><div style="color:var(--dim);font-size:11px">Promedio por persona</div><div style="font-weight:700">${avgPerPerson}</div></div>
+      <div><div style="color:var(--dim);font-size:11px">Hombres vs Mujeres</div>
         <div style="font-weight:700"><span style="color:var(--amber)">${avgA ?? "—"}</span> vs <span style="color:var(--teal)">${avgB ?? "—"}</span></div></div>
     </div>
   </div>`;
 
-  // Barra mensual
+  const maxP = Math.max(1, ...periodData.map(d => d.value));
+  html += `<div class="card" style="margin-bottom:20px">
+    <div class="label">VECES QUE JUGÓ — ${esc(periodLabel().toUpperCase())}</div>
+    <div class="hint">Incluye las veces que moderó y jugó. Cuenta también lo ya programado.</div>
+    ${renderHBar(periodData, maxP, dim, emph, genderColor)}
+    <div style="font-size:11px;color:var(--dim);margin-top:10px"><span style="color:var(--amber)">■</span> Hombres &nbsp;&nbsp;<span style="color:var(--teal)">■</span> Mujeres</div>
+  </div>`;
+
   const maxMonthly = Math.max(1, ...monthlyData.map(d => d.value));
   html += `<div class="card" style="margin-bottom:20px">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
@@ -473,45 +629,10 @@ function renderDashboard() {
     ${renderHBar(monthlyData, maxMonthly, dim, emph, genderColor)}
   </div>`;
 
-  // Barra anual
-  const maxYearly = Math.max(1, ...yearData.map(d => d.value));
   html += `<div class="card" style="margin-bottom:20px">
-    <div class="label">ACUMULADO 2026 — VECES QUE JUGÓ</div>
-    ${renderHBar(yearData, maxYearly, dim, emph, genderColor)}
-  </div>`;
-
-  html += `<div style="font-size:11px;color:var(--dim);margin-bottom:20px">
-    <span style="color:var(--amber)">■</span> Hombres &nbsp;&nbsp;<span style="color:var(--teal)">■</span> Mujeres
-  </div>`;
-
-  // Equipos programados
-  if (upcomingTeams.length > 0) {
-    html += `<div class="card" style="margin-bottom:20px">
-      <div class="label">EQUIPOS PROGRAMADOS</div>
-      <div class="hint">Quién ya está asignado a jugar en cada fecha futura, sin importar el mes.</div>
-      <div style="display:flex;flex-direction:column;gap:12px">
-        ${upcomingTeams.map(t => `
-          <div style="border-top:1px solid var(--line);padding-top:10px">
-            <div style="font-size:12px;color:var(--amber);font-weight:700;margin-bottom:6px">${formatDate(t.date)}</div>
-            ${t.playing.length === 0 ? `<div style="font-size:12px;color:var(--dim)">Todavía no hay nadie asignado a jugar.</div>` : `
-            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:${t.hosting.length?"6px":"0"}">
-              ${t.playing.map(name => {
-                const person = state.roster.find(r => r.name === name);
-                const tier = person ? person.tier : "B";
-                return `<span class="pill2" style="opacity:${dim(tier)?0.35:1};box-shadow:${emph(tier)?`0 0 0 2px ${genderColor(tier)}`:"none"}">${esc(name)}</span>`;
-              }).join("")}
-            </div>`}
-            ${t.hosting.length > 0 ? `<div style="font-size:11px;color:var(--teal)">Host: ${t.hosting.map(esc).join(", ")}</div>` : ""}
-          </div>`).join("")}
-      </div>
-    </div>`;
-  }
-
-  // Total del año + últimos 8 shows
-  html += `<div class="card" style="margin-bottom:20px">
-    <div class="label">TOTAL DEL AÑO + ÚLTIMOS 8 SHOWS</div>
-    <div class="hint">El número es cuántas veces jugó en todo 2026 (incluye programadas a futuro). Los puntos son sus últimos 8 shows en el calendario, de izquierda (más viejo) a derecha (más reciente) — los programados se ven atenuados. Aquí el color de los puntos NO es género: es jugó/hosteó.</div>
-    ${yearData.map(y => {
+    <div class="label">TOTAL DEL PERIODO + ÚLTIMOS 8 SHOWS</div>
+    <div class="hint">El número es cuántas veces jugó en el periodo elegido. Los puntos son sus últimos 8 shows (izquierda = más viejo); los programados se ven atenuados. Aquí el color NO es género.</div>
+    ${periodData.map(y => {
       const vals = state.matrix[y.name] || [];
       const start = Math.max(0, state.dates.length - 8);
       const lastEight = state.dates.slice(start).map((d,i) => ({ date: d, value: vals[start+i], isFuture: d > todaysStr }));
@@ -523,18 +644,13 @@ function renderDashboard() {
         <span style="display:flex;align-items:center;gap:10px">
           <span style="font-size:12px;font-weight:700;color:var(--paper);background:#2c2a31;border-radius:999px;padding:2px 8px;min-width:24px;text-align:center">${y.value}</span>
           <span style="display:flex;gap:3px">
-            ${lastEight.map(s => `<span title="${s.date}${s.isFuture?" (programado)":""}" style="width:10px;height:10px;border-radius:999px;display:inline-block;
-              background:${s.value===1?"var(--amber)":s.value===0?"var(--teal)":"#3a3840"};opacity:${s.isFuture?0.4:1};
-              border:${s.isFuture && s.value!==null ? "1px dashed var(--ink)":"none"}"></span>`).join("")}
+            ${lastEight.map(s => `<span title="${s.date} · ${cellLabel(s.value, s.isFuture)}" style="width:10px;height:10px;border-radius:999px;display:inline-block;
+              background:${cellBg(s.value,"#3a3840")};opacity:${s.isFuture?0.4:1}"></span>`).join("")}
           </span>
         </span>
       </div>`;
     }).join("")}
-    <div style="display:flex;gap:16px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line);font-size:11px;color:var(--mute)">
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);border-radius:999px;margin-right:5px"></span>Jugó</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--teal);border-radius:999px;margin-right:5px"></span>Hosteó</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:#3a3840;border-radius:999px;margin-right:5px"></span>No estuvo</span>
-    </div>
+    ${legendHtml("dot")}
   </div>`;
 
   return html;
@@ -563,12 +679,33 @@ function renderHBar(data, max, dim, emph, genderColor) {
 function renderPlanificarMes() {
   const months = getMonths();
   const monthDates = state.dates.map((d,i)=>({d,i})).filter(x => x.d.slice(0,7) === state.selectedMonth);
-  const activeRoster = [...state.roster.filter(p => p.active)].sort((a,b) => a.name.localeCompare(b.name));
+  const yearIdxs = state.dates.map((d,i)=>({d,i})).filter(x => x.d.slice(0,4) === (state.selectedMonth || "").slice(0,4));
   const ROW_H = 30;
-  const todaysStr = todayStr();
   const idxCur = months.indexOf(state.selectedMonth);
 
-  let html = `<div class="card">
+  if (!state.planSort) state.planSort = { field: "name", dir: "asc" };
+  if (state.planSort.field.startsWith("date:") && !monthDates.some(x => "date:" + x.d === state.planSort.field)) state.planSort = { field: "name", dir: "asc" };
+  const countIn = (p, idxs) => { const vals = state.matrix[p.name] || []; return idxs.reduce((a,{i}) => a + (isPlayed(vals[i]) ? 1 : 0), 0); };
+
+  const rows = peopleWithin(monthDates, false);
+  const { field, dir } = state.planSort;
+  const sortDi = field.startsWith("date:") ? state.dates.indexOf(field.slice(5)) : -1;
+  rows.sort((a,b) => {
+    if (sortDi >= 0) {
+      const c = rankAt((state.matrix[a.name]||[])[sortDi]) - rankAt((state.matrix[b.name]||[])[sortDi]);
+      return c || a.name.localeCompare(b.name);
+    }
+    let cmp = 0;
+    if (field === "name") cmp = a.name.localeCompare(b.name);
+    else if (field === "mes") cmp = countIn(a, monthDates) - countIn(b, monthDates);
+    else if (field === "ano") cmp = countIn(a, yearIdxs) - countIn(b, yearIdxs);
+    if (cmp === 0 && field !== "name") return a.name.localeCompare(b.name);
+    return dir === "asc" ? cmp : -cmp;
+  });
+  const sortArrow = (f) => state.planSort.field === f ? (state.planSort.dir === "asc" ? " ▲" : " ▼") : "";
+  const hasInactive = rows.some(p => !p.active);
+
+  return `<div class="card">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
       <span class="label" style="margin:0">CUADRE DEL MES</span>
       <div style="display:flex;align-items:center;gap:6px">
@@ -579,47 +716,48 @@ function renderPlanificarMes() {
         <button data-action="plan-month-next" ${idxCur>=months.length-1?"disabled":""} class="iconbtn">›</button>
       </div>
     </div>
-    <div class="hint">Toca una celda para ciclar: vacío → jugó → hosteó. Borde rojo = marcado como no disponible ese día. La ✕ elimina la fecha al instante — usa "Deshacer" arriba si fue sin querer. Desliza el centro para ver más fechas — nombres y totales se quedan fijos.</div>
+    <div class="hint">Toca una celda para ciclar: vacío → jugó → moderó → modera y juega. Toca una <b>fecha</b> para subir arriba a quienes estuvieron ese día (tócala otra vez para volver al orden A‑Z). Borde rojo = no disponible.${hasInactive ? " Los nombres en gris e itálica están inactivos, pero participaron este mes." : ""}</div>
 
     <div style="display:flex">
       <div style="width:78px;flex-shrink:0">
-        <div style="height:32px;margin-bottom:4px"></div>
-        ${activeRoster.map(p => `<div title="${esc(p.name)}" style="height:${ROW_H}px;display:flex;align-items:center;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:6px">${esc(p.name)}</div>`).join("")}
-        <div style="height:${ROW_H}px;display:flex;align-items:center;font-size:11px;color:var(--mute);font-weight:700;border-top:1px solid var(--line);margin-top:4px;padding-top:4px">TOTAL</div>
+        <div data-action="sort-plan" data-field="name" style="height:34px;margin-bottom:4px;display:flex;align-items:center;font-size:10px;color:var(--mute);cursor:pointer;user-select:none">Nombre${sortArrow("name")}</div>
+        ${rows.map(p => `<div title="${esc(p.name)}${p.active?"":" (inactivo)"}" style="height:${ROW_H}px;display:flex;align-items:center;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:6px;${nameStyle(p)}">${esc(p.name)}</div>`).join("")}
+        <div style="height:${ROW_H}px;display:flex;align-items:center;font-size:11px;color:var(--mute);font-weight:700;border-top:1px solid var(--line);margin-top:4px;padding-top:4px">JUEGAN</div>
       </div>
 
-      <div style="overflow-x:auto;flex:1">
-        <div style="min-width:${Math.max(monthDates.length*44,44)}px">
-          <div style="display:flex;height:32px;margin-bottom:4px">
+      <div style="overflow-x:auto;min-width:0;flex:0 1 auto;max-width:${Math.min(Math.max(monthDates.length,1),5)*90}px">
+        <div>
+          <div style="display:flex;height:34px;margin-bottom:4px">
             ${monthDates.map(({d}) => {
               const [,mo,day] = d.split("-");
-              return `<div style="width:44px;flex-shrink:0;display:flex;flex-direction:column;align-items:center;justify-content:center">
-                <span style="font-size:11px;color:var(--mute)">${parseInt(day,10)}/${parseInt(mo,10)}</span>
-                <span data-action="delete-date" data-date="${d}" style="font-size:10px;color:var(--coral);cursor:pointer;line-height:1">✕</span>
+              const on = field === "date:" + d;
+              return `<div style="flex:1 0 44px;max-width:90px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px">
+                <span data-action="sort-plan" data-field="date:${d}" style="font-size:11px;font-weight:${on?700:400};color:${on?"var(--ink)":"var(--mute)"};background:${on?"var(--amber)":"transparent"};border-radius:5px;padding:1px 5px;cursor:pointer;user-select:none">${parseInt(day,10)}/${parseInt(mo,10)}</span>
+                <span data-action="delete-date" data-date="${d}" style="font-size:9px;color:var(--coral);cursor:pointer;line-height:1;opacity:.7">✕</span>
               </div>`;
             }).join("")}
           </div>
-          ${activeRoster.map(p => {
+          ${rows.map(p => {
             const vals = state.matrix[p.name] || [];
             return `<div style="display:flex;height:${ROW_H}px">
               ${monthDates.map(({d,i}) => {
                 const v = vals[i];
-                const bg = v===1 ? "var(--amber)" : v===0 ? "var(--teal)" : "#25232a";
                 const isUnavailable = (state.availability[d]||{})[p.name] === false;
-                const label = (v===1?"Jugó":v===0?"Hosteó":"—") + (isUnavailable?" · NO DISPONIBLE":"");
-                const border = isUnavailable ? "2px solid var(--coral)" : (v===null||v===undefined ? "1px solid var(--line)" : "none");
-                return `<div style="width:44px;height:${ROW_H}px;padding:2px;flex-shrink:0;box-sizing:border-box">
+                const label = cellLabel(v, d > todayStr()) + (isUnavailable ? " · NO DISPONIBLE" : "");
+                const border = isUnavailable ? "2px solid var(--coral)" : (hasVal(v) ? "none" : "1px solid var(--line)");
+                const on = field === "date:" + d;
+                return `<div style="flex:1 0 44px;max-width:90px;height:${ROW_H}px;padding:2px;box-sizing:border-box;background:${on?"rgba(232,163,61,.08)":"transparent"}">
                   <div data-action="cycle-plan-cell" data-name="${esc(p.name)}" data-idx="${i}" title="${esc(p.name)} · ${d} · ${label}"
-                    style="width:100%;height:100%;border-radius:5px;background:${bg};border:${border};box-sizing:border-box;cursor:pointer"></div>
+                    style="width:100%;height:100%;border-radius:5px;background:${cellBg(v)};border:${border};box-sizing:border-box;cursor:pointer"></div>
                 </div>`;
               }).join("")}
             </div>`;
           }).join("")}
           <div style="display:flex;height:${ROW_H}px;border-top:1px solid var(--line);margin-top:4px;padding-top:4px">
-            ${monthDates.map(({d,i}) => {
-              const total = activeRoster.reduce((acc,p) => acc + ((state.matrix[p.name]||[])[i]===1?1:0), 0);
+            ${monthDates.map(({i}) => {
+              const total = rows.reduce((acc,p) => acc + (isPlayed((state.matrix[p.name]||[])[i]) ? 1 : 0), 0);
               const tc = total===state.targetCastSize ? "var(--green)" : total < state.targetCastSize ? "#d4b13d" : "var(--coral)";
-              return `<div style="width:44px;flex-shrink:0;display:flex;align-items:center;justify-content:center">
+              return `<div style="flex:1 0 44px;max-width:90px;display:flex;align-items:center;justify-content:center">
                 <span style="font-size:12px;font-weight:700;color:${tc};background:#2c2a31;border-radius:6px;padding:2px 8px;min-width:22px;text-align:center">${total}</span>
               </div>`;
             }).join("")}
@@ -629,27 +767,21 @@ function renderPlanificarMes() {
 
       <div style="display:flex;flex-shrink:0">
         <div style="width:40px">
-          <div style="height:32px;margin-bottom:4px;font-size:10px;color:var(--mute);text-align:center">MES</div>
-          ${activeRoster.map(p => {
-            const vals = state.matrix[p.name] || [];
-            const mesCount = monthDates.reduce((acc,{i}) => acc + (vals[i]===1?1:0), 0);
-            return `<div style="height:${ROW_H}px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:var(--amber)">${mesCount}</div>`;
-          }).join("")}
+          <div data-action="sort-plan" data-field="mes" style="height:34px;margin-bottom:4px;font-size:10px;color:var(--mute);text-align:center;cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:center">MES${sortArrow("mes")}</div>
+          ${rows.map(p => `<div style="height:${ROW_H}px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:var(--amber)">${countIn(p, monthDates)}</div>`).join("")}
           <div style="height:${ROW_H}px;border-top:1px solid var(--line);margin-top:4px;padding-top:4px"></div>
         </div>
         <div style="width:40px">
-          <div style="height:32px;margin-bottom:4px;font-size:10px;color:var(--mute);text-align:center">AÑO</div>
-          ${activeRoster.map(p => {
-            const vals = state.matrix[p.name] || [];
-            const anoCount = vals.reduce((acc,v) => acc + (v===1?1:0), 0);
-            return `<div style="height:${ROW_H}px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700">${anoCount}</div>`;
-          }).join("")}
+          <div data-action="sort-plan" data-field="ano" style="height:34px;margin-bottom:4px;font-size:10px;color:var(--mute);text-align:center;cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:center">${esc((state.selectedMonth||"").slice(0,4))}${sortArrow("ano")}</div>
+          ${rows.map(p => `<div style="height:${ROW_H}px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700">${countIn(p, yearIdxs)}</div>`).join("")}
           <div style="height:${ROW_H}px;border-top:1px solid var(--line);margin-top:4px;padding-top:4px"></div>
         </div>
       </div>
     </div>
 
-    <div style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:11px;color:var(--dim)">
+    ${legendHtml("square", `<span><span style="display:inline-block;width:10px;height:10px;border:2px solid var(--coral);border-radius:2px;margin-right:5px;vertical-align:-2px;box-sizing:border-box"></span>No disponible</span>`)}
+
+    <div style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:11px;color:var(--dim);flex-wrap:wrap">
       <span>Elenco objetivo por show:</span>
       <input type="number" min="1" data-action="set-target-cast" value="${state.targetCastSize}" style="width:44px;background:#2c2a31;color:var(--paper);border:none;border-radius:6px;padding:3px 6px;font-size:12px;text-align:center">
       <span style="color:var(--green)">● justo</span><span style="color:#d4b13d">● falta</span><span style="color:var(--coral)">● sobra</span>
@@ -668,96 +800,179 @@ function renderPlanificarMes() {
       <div style="font-size:11px;color:var(--dim);margin-top:8px">La fecha puede ser de cualquier mes — al agregarla, te lleva directo a verla aquí.</div>
     </div>
   </div>`;
-  return html;
 }
 
 /* =====================================================================
    RENDER — Por mes
    ===================================================================== */
 function renderPorMes() {
-  const alerts = computeAlertsList(getPerformers());
-  let html = `<div class="card" style="overflow-x:auto">
+  const pIdxs = periodIdxs();
+  const months = [...new Set(pIdxs.map(x => x.d.slice(0,7)))].sort();
+  const multiYear = new Set(months.map(m => m.slice(0,4))).size > 1;
+  const people = peopleWithin(pIdxs, true).sort(alpha);
+  return `${renderPeriodBar()}<div class="card" style="overflow-x:auto">
     <div class="label">TENDENCIA MENSUAL POR PERSONA</div>
-    <div class="hint">Cada mes es UNA columna, apilada solo con las fechas donde estuvo activo (sin huecos por ausencias), de abajo (más viejo) hacia arriba (más reciente). Ámbar = jugó, celeste = hosteó. Toca la columna para ver el total.</div>
-    <div style="min-width:480px">
-      ${alerts.map(a => {
-        const vals = state.matrix[a.name] || [];
-        const monthsCols = getMonths().map(m => {
-          const idxs = state.dates.map((d,i)=>({d,i})).filter(x => x.d.slice(0,7)===m && (vals[x.i]===1||vals[x.i]===0));
-          const active = idxs.length;
-          const isTapped = state.tappedBar && state.tappedBar.name===a.name && state.tappedBar.month===m;
-          return `<div data-action="tap-bar" data-name="${esc(a.name)}" data-month="${m}" style="display:flex;flex-direction:column;align-items:center;flex-shrink:0;position:relative;cursor:pointer">
-            ${isTapped ? `<div style="position:absolute;top:-24px;left:50%;transform:translateX(-50%);background:#2c2a31;color:var(--paper);font-size:10px;font-weight:700;border-radius:4px;padding:2px 6px;white-space:nowrap;z-index:3;border:1px solid var(--amber)">${active}</div>` : ""}
-            <div style="display:flex;flex-direction:column-reverse;gap:1px;width:22px;min-height:8px;${isTapped?"padding:2px;border:1px solid var(--paper);border-radius:3px":""}">
-              ${idxs.map(({i}) => `<div style="width:100%;height:8px;border-radius:2px;background:${vals[i]===1?"var(--amber)":"var(--teal)"}"></div>`).join("")}
+    <div class="hint">Cada mes es una columna apilada solo con las fechas en que estuvo (de abajo = más viejo, hacia arriba = más reciente). Toca la columna para ver el total.</div>
+    <div style="min-width:${Math.max(280, months.length*34+20)}px">
+      ${people.map(p => {
+        const vals = state.matrix[p.name] || [];
+        const cols = months.map(m => {
+          const idxs = pIdxs.filter(x => x.d.slice(0,7)===m && hasVal(vals[x.i]));
+          const isTapped = state.tappedBar && state.tappedBar.name===p.name && state.tappedBar.month===m;
+          const played = idxs.filter(x => isPlayed(vals[x.i])).length;
+          return `<div data-action="tap-bar" data-name="${esc(p.name)}" data-month="${m}" style="display:flex;flex-direction:column;align-items:center;flex-shrink:0;position:relative;cursor:pointer;width:24px">
+            ${isTapped ? `<div style="position:absolute;top:-24px;left:50%;transform:translateX(-50%);background:#2c2a31;color:var(--paper);font-size:10px;font-weight:700;border-radius:4px;padding:2px 6px;white-space:nowrap;z-index:3;border:1px solid var(--amber)">${played} jugó · ${idxs.length} total</div>` : ""}
+            <div style="display:flex;flex-direction:column-reverse;gap:1px;width:20px;min-height:8px;${isTapped?"outline:1px solid var(--paper);outline-offset:1px;border-radius:3px":""}">
+              ${idxs.map(({i}) => `<div style="width:100%;height:8px;border-radius:2px;background:${cellBg(vals[i])}"></div>`).join("")}
             </div>
-            <div style="font-size:9px;color:var(--dim);margin-top:4px">${monthLabel(m).slice(0,1)}</div>
+            <div style="font-size:9px;color:var(--dim);margin-top:4px;white-space:nowrap">${monthLabel(m).slice(0, multiYear ? 1 : 3)}${multiYear ? m.slice(2,4) : ""}</div>
           </div>`;
         }).join("");
         return `<div style="margin-bottom:22px">
-          <div style="font-size:13px;font-weight:600;margin-bottom:6px">${esc(a.name)}</div>
-          <div style="display:flex;align-items:flex-end;gap:10px;height:44px">${monthsCols}</div>
+          <div style="font-size:13px;font-weight:600;margin-bottom:6px;${nameStyle(p)}">${esc(p.name)}${p.active?"":" · inactivo"}</div>
+          <div style="display:flex;align-items:flex-end;gap:10px;min-height:44px">${cols}</div>
         </div>`;
       }).join("")}
     </div>
-    <div style="display:flex;gap:16px;margin-top:8px;font-size:11px;color:var(--mute);flex-wrap:wrap">
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);border-radius:2px;margin-right:5px"></span>Jugó</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--teal);border-radius:2px;margin-right:5px"></span>Hosteó</span>
-    </div>
+    ${legendHtml("square")}
   </div>`;
-  return html;
 }
 
 /* =====================================================================
    RENDER — Año completo
    ===================================================================== */
-function renderAnoCompleto() {
-  const alerts = [...computeAlertsList(getPerformers())].sort((a,b) => a.name.localeCompare(b.name));
-  const months = getMonths();
+function renderHistorial() {
+  const pIdxs = periodIdxs();
   const todaysStr = todayStr();
-  let html = `<div class="card">
-    <div class="label">TODO EL AÑO — CADA CELDA ES UNA FECHA</div>
-    <div class="hint">Una fila de celdas ámbar seguidas = racha consecutiva. Desliza hacia la derecha para ver los demás meses — los nombres no se mueven.</div>
+  const C = 22;
+  const sd = state.histSortDate && pIdxs.some(x => x.d === state.histSortDate) ? state.histSortDate : null;
+  const sdi = sd ? state.dates.indexOf(sd) : -1;
+  const people = peopleWithin(pIdxs, true).sort((a,b) => {
+    if (sdi >= 0) { const c = rankAt((state.matrix[a.name]||[])[sdi]) - rankAt((state.matrix[b.name]||[])[sdi]); if (c) return c; }
+    return a.name.localeCompare(b.name);
+  });
+  const months = [...new Set(pIdxs.map(x => x.d.slice(0,7)))];
+  const multiYear = new Set(months.map(m => m.slice(0,4))).size > 1;
+
+  let summary = "";
+  if (sd) {
+    const at = (v) => people.filter(p => (state.matrix[p.name]||[])[sdi] === v).map(p => esc(p.name));
+    const pl = at(1), hp = at(2), ho = at(0);
+    summary = `<div style="background:#25232a;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.6">
+      <b style="color:var(--amber)">${weekday(sd)} ${formatDate(sd)} ${sd.slice(0,4)}</b> · ${pl.length + hp.length} jugaron
+      ${hp.length ? `<br><span style="color:var(--magenta)">Moderó y jugó:</span> ${hp.join(", ")}` : ""}
+      ${ho.length ? `<br><span style="color:var(--teal)">Moderó:</span> ${ho.join(", ")}` : ""}
+      ${pl.length ? `<br><span style="color:var(--amber)">Jugaron:</span> ${pl.join(", ")}` : ""}
+      <div data-action="hist-sort-date" data-date="${sd}" style="margin-top:4px;color:var(--dim);text-decoration:underline;cursor:pointer;display:inline-block">quitar orden por fecha</div>
+    </div>`;
+  }
+
+  return `${renderPeriodBar()}<div class="card">
+    <div class="label">HISTORIAL — CADA CELDA ES UNA FECHA</div>
+    <div class="hint">Toca el número de una fecha para ver quiénes estuvieron ese día: suben arriba y se resume debajo. Aparecen también los inactivos que participaron en el periodo (en gris). Celdas ámbar seguidas = racha.</div>
+    ${summary}
     <div style="display:flex">
       <div style="width:84px;flex-shrink:0">
-        <div style="height:18px;margin-bottom:6px"></div>
-        ${alerts.map(a => `<div title="${esc(a.name)}" style="height:20px;margin-bottom:3px;display:flex;align-items:center;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:6px">${esc(a.name)}</div>`).join("")}
+        <div style="height:40px"></div>
+        ${people.map(p => `<div title="${esc(p.name)}" style="height:${C}px;margin-bottom:2px;display:flex;align-items:center;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:6px;${nameStyle(p)}">${esc(p.name)}</div>`).join("")}
       </div>
-      <div style="overflow-x:auto;flex:1">
-        <div style="min-width:${state.dates.length*20}px">
-          <div style="display:flex;height:18px;margin-bottom:6px">
+      <div style="overflow-x:auto;flex:1;min-width:0">
+        <div style="min-width:${pIdxs.length*C}px">
+          <div style="display:flex;height:16px;margin-bottom:2px">
             ${months.map(m => {
-              const count = state.dates.filter(d => d.slice(0,7)===m).length;
-              return `<div style="width:${count*20}px;font-size:10px;color:var(--mute);text-align:center;border-left:2px solid #5a5762;flex-shrink:0">${monthLabel(m).split(" ")[0]}</div>`;
+              const count = pIdxs.filter(x => x.d.slice(0,7)===m).length;
+              const lbl = monthLabel(m).split(" ")[0] + (multiYear ? " " + m.slice(2,4) : "");
+              return `<div style="width:${count*C}px;font-size:10px;color:var(--mute);text-align:left;padding-left:3px;border-left:2px solid #5a5762;flex-shrink:0;white-space:nowrap;overflow:hidden">${lbl}</div>`;
             }).join("")}
           </div>
-          ${alerts.map(a => {
-            const vals = state.matrix[a.name] || [];
-            return `<div style="display:flex;height:20px;margin-bottom:3px">
-              ${state.dates.map((d,i) => {
+          <div style="display:flex;height:20px;margin-bottom:2px">
+            ${pIdxs.map(({d}) => {
+              const on = d === sd;
+              return `<div data-action="hist-sort-date" data-date="${d}" title="${weekday(d)} ${formatDate(d)}" style="width:${C}px;flex-shrink:0;display:flex;align-items:center;justify-content:center;cursor:pointer;user-select:none">
+                <span style="font-size:9px;font-weight:${on?700:500};color:${on?"var(--ink)":d>todaysStr?"var(--dim)":"var(--mute)"};background:${on?"var(--amber)":"transparent"};border-radius:4px;padding:1px 2px">${parseInt(d.slice(8),10)}</span>
+              </div>`;
+            }).join("")}
+          </div>
+          ${people.map(p => {
+            const vals = state.matrix[p.name] || [];
+            return `<div style="display:flex;height:${C}px;margin-bottom:2px">
+              ${pIdxs.map(({d,i}, k) => {
                 const v = vals[i];
                 const isFuture = d > todaysStr;
-                const isMonthStart = i===0 || state.dates[i-1].slice(0,7) !== d.slice(0,7);
-                const bg = v===1?"var(--amber)":v===0?"var(--teal)":"#2c2a31";
-                const label = v===1?(isFuture?"Juega (planificado)":"Jugó"):v===0?(isFuture?"Hostea (planificado)":"Hosteó"):"No estuvo";
-                return `<div title="${esc(a.name)} · ${d} · ${label}" style="width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;position:relative">
+                const isMonthStart = k===0 || pIdxs[k-1].d.slice(0,7) !== d.slice(0,7);
+                const on = d === sd;
+                return `<div title="${esc(p.name)} · ${d} · ${cellLabel(v, isFuture)}" style="width:${C}px;height:${C}px;flex-shrink:0;display:flex;align-items:center;justify-content:center;position:relative;background:${on?"rgba(232,163,61,.12)":"transparent"}">
                   ${isMonthStart ? `<div style="position:absolute;left:0;top:0;bottom:0;width:2px;background:#5a5762"></div>` : ""}
-                  <div style="width:16px;height:16px;border-radius:3px;background:${bg};opacity:${isFuture?0.45:1};border:${isFuture && v!==null ? "1px dashed var(--ink)":"none"}"></div>
+                  <div style="width:16px;height:16px;border-radius:3px;background:${cellBg(v,"#2c2a31")};opacity:${isFuture?0.45:1}"></div>
                 </div>`;
               }).join("")}
             </div>`;
           }).join("")}
         </div>
       </div>
+      <div style="width:36px;flex-shrink:0">
+        <div style="height:40px;font-size:9px;color:var(--mute);display:flex;align-items:flex-end;justify-content:center;padding-bottom:4px">JUGÓ</div>
+        ${people.map(p => {
+          const vals = state.matrix[p.name] || [];
+          const n = pIdxs.reduce((a,{i}) => a + (isPlayed(vals[i]) ? 1 : 0), 0);
+          return `<div style="height:${C}px;margin-bottom:2px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700">${n}</div>`;
+        }).join("")}
+      </div>
     </div>
-    <div style="display:flex;gap:16px;margin-top:16px;font-size:11px;color:var(--mute);flex-wrap:wrap">
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);border-radius:2px;margin-right:5px"></span>Jugó</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--teal);border-radius:2px;margin-right:5px"></span>Hosteó</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:#2c2a31;border-radius:2px;margin-right:5px"></span>No estuvo</span>
-      <span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);opacity:0.45;border-radius:2px;margin-right:5px"></span>Planificado</span>
-    </div>
+    ${legendHtml("square", `<span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);opacity:0.45;border-radius:2px;margin-right:5px"></span>Programado</span>`)}
   </div>`;
-  return html;
+}
+
+function renderPorFecha() {
+  const pIdxs = periodIdxs();
+  const t = todayStr();
+  const people = [...state.roster].sort(alpha);
+  const upcoming = pIdxs.filter(x => x.d > t).sort((a,b) => a.d.localeCompare(b.d));
+  const past = pIdxs.filter(x => x.d <= t).sort((a,b) => b.d.localeCompare(a.d));
+  const pill = (p, color) => `<span class="pill2" style="border:1px solid ${color};${p.active?"":"opacity:.7;font-style:italic"}">${esc(p.name)}</span>`;
+  const card = ({d,i}, fut) => {
+    const at = (v) => people.filter(p => (state.matrix[p.name]||[])[i] === v);
+    const pl = at(1), hp = at(2), ho = at(0);
+    const nPlay = pl.length + hp.length;
+    const unavailable = Object.entries(state.availability[d] || {}).filter(([,v]) => v === false).map(([n]) => n);
+    return `<div class="card" style="margin-bottom:10px;${fut?"border:1px dashed #3a3840":""}">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+        <div style="font-size:14px;font-weight:700">${weekday(d)} ${formatDate(d)} <span style="font-size:11px;color:var(--dim);font-weight:400">${d.slice(0,4)}${fut?" · programado":""}</span></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span style="font-size:12px;color:var(--amber);font-weight:700">${nPlay} juegan</span>
+          <button data-action="copy-lineup" data-idx="${i}" style="background:#2c2a31;border:none;color:${state.copiedIdx===i?"var(--green)":"var(--mute)"};border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer">${state.copiedIdx===i?"Copiado ✓":"Copiar"}</button>
+        </div>
+      </div>
+      ${nPlay + ho.length === 0 ? `<div style="font-size:12px;color:var(--dim)">Sin nadie asignado.</div>` : `
+      <div style="display:flex;flex-wrap:wrap;gap:6px">
+        ${hp.map(p => pill(p, "var(--magenta)")).join("")}
+        ${ho.map(p => pill(p, "var(--teal)")).join("")}
+        ${pl.map(p => pill(p, "var(--amber)")).join("")}
+      </div>`}
+      ${fut && unavailable.length ? `<div style="font-size:11px;color:var(--coral);margin-top:8px">No disponibles: ${unavailable.map(esc).join(", ")}</div>` : ""}
+    </div>`;
+  };
+  return `${renderPeriodBar()}
+    <div class="hint">Cada tarjeta es un show con todos los que estuvieron, estén activos o no (inactivos en itálica). "Copiar" copia el equipo para pegarlo en WhatsApp.</div>
+    <div style="display:flex;gap:14px;margin-bottom:14px;font-size:11px;color:var(--mute);flex-wrap:wrap">
+      <span><span style="display:inline-block;width:10px;height:10px;border:1px solid var(--amber);border-radius:999px;margin-right:5px"></span>Jugó</span>
+      <span><span style="display:inline-block;width:10px;height:10px;border:1px solid var(--teal);border-radius:999px;margin-right:5px"></span>Moderó</span>
+      <span><span style="display:inline-block;width:10px;height:10px;border:1px solid var(--magenta);border-radius:999px;margin-right:5px"></span>Moderó y jugó</span>
+    </div>
+    ${upcoming.length ? `<div class="label" style="margin-bottom:8px">PRÓXIMOS</div>${upcoming.map(x => card(x, true)).join("")}` : ""}
+    ${past.length ? `<div class="label" style="margin:16px 0 8px">REALIZADOS</div>${past.map(x => card(x, false)).join("")}` : ""}
+    ${!upcoming.length && !past.length ? `<div style="font-size:13px;color:var(--dim)">No hay shows en este periodo.</div>` : ""}`;
+}
+function lineupText(i) {
+  const d = state.dates[i];
+  const people = [...state.roster].sort(alpha);
+  const at = (v) => people.filter(p => (state.matrix[p.name]||[])[i] === v).map(p => p.name);
+  const pl = at(1), hp = at(2), ho = at(0);
+  let s = `${weekday(d)} ${formatDate(d)}\n`;
+  if (hp.length) s += `Modera y juega: ${hp.join(", ")}\n`;
+  if (ho.length) s += `Modera: ${ho.join(", ")}\n`;
+  if (pl.length) s += `Juegan: ${pl.join(", ")}\n`;
+  return s.trim();
 }
 
 /* =====================================================================
@@ -821,7 +1036,7 @@ function renderAlertas() {
           ${esc(a.name)}
         </span>
         <span style="display:flex;gap:3px">
-          ${last8.map(v => `<span style="width:10px;height:10px;border-radius:999px;display:inline-block;background:${v===1?"var(--amber)":v===0?"var(--teal)":"#3a3840"}"></span>`).join("")}
+          ${last8.map(v => `<span style="width:10px;height:10px;border-radius:999px;display:inline-block;background:${cellBg(v,"#3a3840")}"></span>`).join("")}
         </span>
       </div>`;
     }).join("")}
@@ -834,52 +1049,74 @@ function renderAlertas() {
    RENDER — Disponibilidad
    ===================================================================== */
 function renderDisponibilidad() {
-  const active = state.roster.filter(p => p.active);
-  let html = `<div class="card">
-    <div class="label">DISPONIBILIDAD</div>
-    <div class="hint">Elige una persona y marca sus fechas venideras. Toca para ciclar: sin responder → disponible → no disponible.</div>
-    <div style="margin-bottom:16px">
-      <label style="font-size:12px;color:var(--mute);display:block;margin-bottom:6px">Persona</label>
-      <select data-action="set-avail-person" style="background:#2c2a31;color:var(--paper);border:none;border-radius:6px;padding:8px 10px;font-size:14px;width:100%">
-        <option value="">Elige una persona…</option>
-        ${active.map(p => `<option value="${esc(p.name)}" ${p.name===state.availPerson?"selected":""}>${esc(p.name)} (${genderLabel(p.tier)})</option>`).join("")}
-      </select>
-    </div>`;
-
-  if (!state.availPerson) {
-    html += `<div style="font-size:13px;color:var(--dim)">Elige una persona arriba para ver sus fechas venideras.</div></div>`;
-    return html;
-  }
-
   const t = todayStr();
-  const upcoming = [...new Set([...state.dates.filter(d => d > t), ...Object.keys(state.availability).filter(d => d > t)])].sort();
+  const upcoming = [...new Set([...state.dates.filter(d => d >= t), ...Object.keys(state.availability).filter(d => d >= t)])].sort();
+  const rows = state.roster.filter(p => p.active).sort(alpha);
+  const ROW_H = 30;
 
-  html += `<div style="display:flex;flex-direction:column;gap:6px;max-height:380px;overflow-y:auto;margin-bottom:14px">`;
+  let grid = "";
   if (upcoming.length === 0) {
-    html += `<div style="font-size:13px;color:var(--dim)">No hay fechas venideras todavía. Agrega una abajo.</div>`;
-  }
-  upcoming.forEach(d => {
-    const st = (state.availability[d]||{})[state.availPerson];
-    const color = st===true ? "var(--green)" : st===false ? "var(--coral)" : "#3a3840";
-    const label = st===true ? "Disponible" : st===false ? "No disponible" : "Sin responder";
-    const isShowDate = state.dates.includes(d);
-    html += `<div data-action="cycle-availability" data-date="${d}" data-name="${esc(state.availPerson)}"
-      style="display:flex;justify-content:space-between;align-items:center;background:#25232a;border:1px solid ${color};border-radius:8px;padding:10px 12px;cursor:pointer">
-      <span style="font-size:14px">${formatDate(d)} ${!isShowDate ? `<span style="font-size:10px;color:var(--dim)"> · consulta</span>` : ""}</span>
-      <span style="font-size:12px;font-weight:700;color:${color}">${label}</span>
+    grid = `<div style="font-size:13px;color:var(--dim);margin-bottom:12px">No hay fechas venideras. Agrégalas en "planificar mes" o como consulta abajo.</div>`;
+  } else {
+    grid = `<div style="display:flex">
+      <div style="width:78px;flex-shrink:0">
+        <div style="height:38px;margin-bottom:4px"></div>
+        ${rows.map(p => `<div style="height:${ROW_H}px;display:flex;align-items:center;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:6px">${esc(p.name)}</div>`).join("")}
+        <div style="height:${ROW_H}px;display:flex;align-items:center;font-size:10px;color:var(--mute);font-weight:700;border-top:1px solid var(--line);margin-top:4px;padding-top:4px">DISPON.</div>
+      </div>
+      <div style="overflow-x:auto;flex:1;min-width:0">
+        <div style="display:flex;height:38px;margin-bottom:4px">
+          ${upcoming.map(d => {
+            const isShow = state.dates.includes(d);
+            return `<div style="flex:1 0 46px;max-width:80px;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.2">
+              <span style="font-size:9px;color:var(--dim)">${weekday(d)}</span>
+              <span style="font-size:11px;color:${isShow?"var(--paper)":"var(--mute)"};font-weight:${isShow?600:400}">${parseInt(d.slice(8),10)}/${parseInt(d.slice(5,7),10)}</span>
+              ${isShow ? "" : `<span data-action="delete-consult-date" data-date="${d}" style="font-size:9px;color:var(--coral);cursor:pointer">consulta ✕</span>`}
+            </div>`;
+          }).join("")}
+        </div>
+        ${rows.map(p => `<div style="display:flex;height:${ROW_H}px">
+          ${upcoming.map(d => {
+            const st = (state.availability[d]||{})[p.name];
+            const di = state.dates.indexOf(d);
+            const v = di >= 0 ? (state.matrix[p.name]||[])[di] : null;
+            const bg = st === true ? "var(--green)" : st === false ? "var(--coral)" : "#25232a";
+            const mark = st === true ? "✓" : st === false ? "✕" : "";
+            return `<div style="flex:1 0 46px;max-width:80px;height:${ROW_H}px;padding:2px;box-sizing:border-box">
+              <div data-action="cycle-availability" data-date="${d}" data-name="${esc(p.name)}" title="${esc(p.name)} · ${d}"
+                style="width:100%;height:100%;border-radius:5px;background:${bg};border:${st===undefined?"1px solid var(--line)":"none"};box-sizing:border-box;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:3px;font-size:12px;font-weight:700;color:var(--ink);position:relative">
+                ${mark}
+                ${hasVal(v) ? `<span style="position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:999px;background:${cellBg(v)};box-shadow:0 0 0 1px var(--ink)"></span>` : ""}
+              </div>
+            </div>`;
+          }).join("")}
+        </div>`).join("")}
+        <div style="display:flex;height:${ROW_H}px;border-top:1px solid var(--line);margin-top:4px;padding-top:4px">
+          ${upcoming.map(d => {
+            const m = state.availability[d] || {};
+            const yes = rows.filter(p => m[p.name] === true).length;
+            const no = rows.filter(p => m[p.name] === false).length;
+            return `<div style="flex:1 0 46px;max-width:80px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700">
+              <span style="color:var(--green)">${yes}</span><span style="color:var(--dim);margin:0 2px">/</span><span style="color:var(--coral)">${no}</span>
+            </div>`;
+          }).join("")}
+        </div>
+      </div>
     </div>`;
-  });
-  html += `</div>`;
+  }
 
-  html += `<div style="padding-top:12px;border-top:1px solid var(--line)">
-    <div class="hint" style="margin-bottom:8px">¿Preguntaste por una fecha que aún no está en el calendario? Agrégala aquí solo para consultar disponibilidad.</div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <input type="date" data-action="set-avail-new-date" value="${state.availNewDate}" style="background:#2c2a31;color:var(--paper);border:none;border-radius:6px;padding:8px 10px;font-size:14px">
-      <button data-action="confirm-avail-new-date" ${!state.availNewDate?"disabled":""} style="background:${state.availNewDate?"var(--amber)":"#3a3840"};color:${state.availNewDate?"var(--ink)":"var(--dim)"};border:none;border-radius:6px;padding:8px 14px;font-weight:700;cursor:${state.availNewDate?"pointer":"not-allowed"}">Agregar y marcar</button>
+  return `<div class="card">
+    <div class="label">DISPONIBILIDAD — FECHAS VENIDERAS</div>
+    <div class="hint">Toca una celda para ciclar: sin responder → disponible (✓) → no disponible (✕). Lo que marques como no disponible sale con borde rojo en "planificar mes". El puntito de color en la esquina indica que ya está asignado ese día.</div>
+    ${grid}
+    <div style="padding-top:12px;margin-top:12px;border-top:1px solid var(--line)">
+      <div class="hint" style="margin-bottom:8px">¿Estás preguntando por una fecha que aún no es show? Agrégala solo como consulta (no cuenta como show).</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input type="date" data-action="set-avail-new-date" value="${state.availNewDate}" style="background:#2c2a31;color:var(--paper);border:none;border-radius:6px;padding:8px 10px;font-size:14px">
+        <button data-action="confirm-avail-new-date" ${!state.availNewDate?"disabled":""} style="background:${state.availNewDate?"var(--amber)":"#3a3840"};color:${state.availNewDate?"var(--ink)":"var(--dim)"};border:none;border-radius:6px;padding:8px 14px;font-weight:700;cursor:${state.availNewDate?"pointer":"not-allowed"}">Agregar consulta</button>
+      </div>
     </div>
-  </div></div>`;
-
-  return html;
+  </div>`;
 }
 
 /* =====================================================================
@@ -900,7 +1137,7 @@ function renderElenco() {
 
   html += `<div class="card">
     <div class="label">ELENCO COMPLETO (${state.roster.length})</div>
-    <div class="hint">"Inactivo" lo saca de gráficas y alertas, pero conserva su historial. Eliminar borra a la persona y sus datos por completo.</div>
+    <div class="hint">"Inactivo" lo saca de sugerencias, alertas y de la planificación futura, pero sigue apareciendo (en gris) en los meses y fechas donde participó. Eliminar borra a la persona y sus datos por completo.</div>
     <div style="display:flex;flex-direction:column;gap:6px">
       ${state.roster.map(p => `
         <div style="display:flex;justify-content:space-between;align-items:center;background:#25232a;border-radius:8px;padding:8px 12px;opacity:${p.active?1:0.5}">
@@ -927,18 +1164,19 @@ function render() {
     return;
   }
 
-  const tabs = ["dashboard","planificar mes","por mes","año completo","alertas","disponibilidad","elenco"];
+  const tabs = ["dashboard","planificar mes","disponibilidad","por fecha","historial","por mes","alertas","elenco"];
 
   let body = "";
   if (state.tab === "dashboard") body = renderDashboard();
   else if (state.tab === "planificar mes") body = renderPlanificarMes();
   else if (state.tab === "por mes") body = renderPorMes();
-  else if (state.tab === "año completo") body = renderAnoCompleto();
+  else if (state.tab === "historial") body = renderHistorial();
+  else if (state.tab === "por fecha") body = renderPorFecha();
   else if (state.tab === "alertas") body = renderAlertas();
   else if (state.tab === "disponibilidad") body = renderDisponibilidad();
   else if (state.tab === "elenco") body = renderElenco();
 
-  const showFilter = state.tab !== "elenco" && state.tab !== "planificar mes";
+  const showFilter = ["dashboard","historial","por mes","alertas"].includes(state.tab);
 
   app.innerHTML = `
     <style>
@@ -1006,7 +1244,27 @@ document.addEventListener("click", (e) => {
     case "redo": redo(); break;
     case "plan-month-prev": { const ms = getMonths(); const i = ms.indexOf(state.selectedMonth); if (i>0) { state.selectedMonth = ms[i-1]; render(); } break; }
     case "plan-month-next": { const ms = getMonths(); const i = ms.indexOf(state.selectedMonth); if (i<ms.length-1) { state.selectedMonth = ms[i+1]; render(); } break; }
+    case "sort-plan": {
+      const f = el.dataset.field;
+      if (!state.planSort) state.planSort = { field: "name", dir: "asc" };
+      if (f.startsWith("date:")) state.planSort = state.planSort.field === f ? { field: "name", dir: "asc" } : { field: f, dir: "asc" };
+      else if (state.planSort.field === f) state.planSort.dir = state.planSort.dir === "asc" ? "desc" : "asc";
+      else state.planSort = { field: f, dir: f === "name" ? "asc" : "desc" };
+      render();
+      break;
+    }
     case "delete-date": deleteDate(el.dataset.date); break;
+    case "set-period": state.period = el.dataset.period; try { localStorage.setItem("period", state.period); } catch (e2) {} state.tappedBar = null; render(); break;
+    case "hist-sort-date": state.histSortDate = state.histSortDate === el.dataset.date ? null : el.dataset.date; render(); break;
+    case "delete-consult-date": deleteConsultDate(el.dataset.date); break;
+    case "copy-lineup": {
+      const i = parseInt(el.dataset.idx,10);
+      const txt = lineupText(i);
+      const done = () => { state.copiedIdx = i; render(); setTimeout(() => { if (state.copiedIdx === i) { state.copiedIdx = null; render(); } }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, () => window.prompt("Copia el equipo:", txt));
+      else window.prompt("Copia el equipo:", txt);
+      break;
+    }
     case "cycle-plan-cell": cyclePlanCell(el.dataset.name, parseInt(el.dataset.idx,10)); break;
     case "open-add-plan-date": state.addingPlanDate = true; render(); break;
     case "cancel-add-plan-date": state.addingPlanDate = false; state.planNewDate = ""; render(); break;
@@ -1020,7 +1278,7 @@ document.addEventListener("click", (e) => {
     }
     case "cycle-availability": cycleAvailability(el.dataset.date, el.dataset.name); break;
     case "confirm-avail-new-date": {
-      if (state.availNewDate && state.availPerson) { cycleAvailability(state.availNewDate, state.availPerson); state.availNewDate = ""; render(); }
+      if (state.availNewDate) { const d = state.availNewDate; state.availNewDate = ""; addConsultDate(d); }
       break;
     }
     case "toggle-gender": toggleGender(el.dataset.name); break;
