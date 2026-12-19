@@ -975,17 +975,17 @@
     {
       "name": "Gabi",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Shakira",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Ivan",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Suzette",
@@ -1000,7 +1000,7 @@
     {
       "name": "Krystal",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Franchy",
@@ -1020,7 +1020,7 @@
     {
       "name": "Gaby",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Abigail",
@@ -1030,17 +1030,17 @@
     {
       "name": "Pierre",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Shanisse",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Laura",
       "tier": "B",
-      "active": false
+      "active": true
     },
     {
       "name": "Antonio",
@@ -1050,7 +1050,7 @@
     {
       "name": "Dimitri",
       "tier": "A",
-      "active": false
+      "active": true
     },
     {
       "name": "Melissa",
