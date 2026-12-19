@@ -44,7 +44,8 @@
     "2026-11-20",
     "2026-11-27",
     "2026-12-04",
-    "2026-12-11"
+    "2026-12-11",
+    "2026-12-26"
   ],
   "matrix": {
     "Carlos": [
@@ -92,7 +93,8 @@
       1,
       1,
       null,
-      1
+      1,
+      null
     ],
     "Luinis": [
       1,
@@ -139,6 +141,7 @@
       null,
       null,
       1,
+      null,
       null
     ],
     "Gabi": [
@@ -184,6 +187,7 @@
       null,
       null,
       2,
+      null,
       null,
       null,
       null
@@ -233,6 +237,7 @@
       null,
       null,
       null,
+      null,
       null
     ],
     "Ivan": [
@@ -273,6 +278,7 @@
       null,
       null,
       1,
+      null,
       null,
       null,
       null,
@@ -327,7 +333,8 @@
       1,
       1,
       1,
-      2
+      2,
+      null
     ],
     "Nanita": [
       null,
@@ -374,7 +381,8 @@
       null,
       1,
       null,
-      1
+      1,
+      null
     ],
     "Krystal": [
       1,
@@ -403,6 +411,7 @@
       1,
       null,
       1,
+      null,
       null,
       null,
       null,
@@ -468,6 +477,7 @@
       null,
       null,
       1,
+      null,
       null
     ],
     "Guille": [
@@ -515,6 +525,7 @@
       1,
       1,
       1,
+      null,
       null
     ],
     "Francheska": [
@@ -562,6 +573,7 @@
       1,
       2,
       1,
+      null,
       null
     ],
     "Gaby": [
@@ -606,6 +618,7 @@
       null,
       null,
       1,
+      null,
       null,
       null,
       null,
@@ -656,7 +669,8 @@
       null,
       null,
       null,
-      1
+      1,
+      null
     ],
     "Pierre": [
       null,
@@ -685,6 +699,7 @@
       null,
       1,
       1,
+      null,
       null,
       null,
       null,
@@ -750,6 +765,7 @@
       null,
       null,
       null,
+      null,
       null
     ],
     "Laura": [
@@ -790,6 +806,7 @@
       null,
       null,
       1,
+      null,
       null,
       null,
       null,
@@ -844,7 +861,8 @@
       null,
       null,
       null,
-      1
+      1,
+      null
     ],
     "Dimitri": [
       null,
@@ -888,6 +906,7 @@
       null,
       null,
       1,
+      null,
       null,
       null,
       null,
@@ -938,7 +957,8 @@
       null,
       null,
       null,
-      1
+      1,
+      null
     ]
   },
   "roster": [
