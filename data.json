@@ -478,7 +478,7 @@
       null,
       1,
       null,
-      2
+      null
     ],
     "Guille": [
       null,
@@ -975,17 +975,17 @@
     {
       "name": "Gabi",
       "tier": "B",
-      "active": true
+      "active": false
     },
     {
       "name": "Shakira",
       "tier": "B",
-      "active": true
+      "active": false
     },
     {
       "name": "Ivan",
       "tier": "A",
-      "active": true
+      "active": false
     },
     {
       "name": "Suzette",
@@ -1000,7 +1000,7 @@
     {
       "name": "Krystal",
       "tier": "B",
-      "active": true
+      "active": false
     },
     {
       "name": "Franchy",
